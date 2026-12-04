@@ -20,7 +20,9 @@ DF = DF[DF["in_scope"]].copy()
 MIN_DATE, MAX_DATE = DF["posted"].min(), DF["posted"].max()
 
 INK, ACCENT, MUTED, OTHER = "#1D2A33", "#0E7C86", "#C7D3D6", "#A9B4B8"
-DONUT_COLORS = [ACCENT, "#6FB7BD", "#C7D3D6"]
+PALETTE = ["#0E7C86", "#F2A541", "#E4572E", "#7B61C9", "#2F8FDE", "#3DAA6D",
+           "#D6457E", "#C9A227", "#4C6A92", "#8DB63C", "#9C6B4E", "#35B6C8"]
+INVOICE_COLORS = {"Received": "#3DAA6D", "Not received": "#E4572E", "Not recorded": "#A9B4B8"}
 FONT = "Segoe UI, Inter, system-ui, sans-serif"
 TOP_N = 8
 
@@ -37,7 +39,7 @@ FIELD_LABEL = {"bucket": "Period", "ChartClass": "Class", "Insurer": "Insurer", 
                "Client Type": "Client type", "new_renew": "Business", "ARiS Classification": "Segment",
                "Ins Class": "Product", "Client Name": "Client", "group": "Client group",
                "Insured Name": "Insured", "seg": "Client segment", "Non-renewable Policy": "Cover type",
-               "expiry_month": "Expiry month", "wk": "Week", "day": "Day"}
+               "expiry_month": "Expiry month", "wk": "Week", "day": "Day", "is_new_client": "Clients"}
 
 # Drill paths: home chart -> fields to walk through. After the last field comes the DN table.
 PATHS = {
@@ -51,6 +53,8 @@ TREND_LEVELS = {"D": ["bucket"], "W": ["bucket", "day"], "M": ["bucket", "wk", "
 SIDE_PANEL = {"g-insurer"}  # paths that also show invoice status and payment method
 TIME_FIELDS = {"bucket", "wk", "day", "expiry_month"}  # shown as columns, in date order
 DRILL_TOP_N = 12
+KPI_DRILLS = {"k-cli": "All clients", "k-new": "New clients"}  # KPI cards that open a client list
+KPI_OF = {"k-cli-card": "k-cli", "k-new-card": "k-new"}
 KPI_IDS = ["k-prem", "k-pol", "k-cli", "k-new", "k-col"]
 
 
@@ -102,8 +106,16 @@ def top_n(s, selected, n=TOP_N):
     return pd.concat([head, pd.Series({"Other": rest})]) if len(s) > len(head) else head
 
 
-def bar_colors(labels, selected):
-    return [OTHER if l == "Other" else ACCENT if selected in (None, l) else MUTED for l in labels]
+def bar_colors(labels, selected, multicolor=True):
+    out = []
+    for i, l in enumerate(labels):
+        if l == "Other":
+            out.append(OTHER)
+        elif selected not in (None, l):
+            out.append(MUTED)  # something else is selected: fade the rest
+        else:
+            out.append(PALETTE[i % len(PALETTE)] if multicolor else ACCENT)
+    return out
 
 
 def base_layout(fig, height):
@@ -121,12 +133,12 @@ def empty_fig(height):
     return base_layout(fig, height)
 
 
-def bar_fig(s, selected, metric, horizontal=True, height=250):
+def bar_fig(s, selected, metric, horizontal=True, height=250, multicolor=None):
     if s.empty:
         return empty_fig(height)
     labels, vals = list(s.index), list(s.values)
     kw = dict(x=vals, y=labels, orientation="h") if horizontal else dict(x=labels, y=vals)
-    fig = go.Figure(go.Bar(**kw, marker_color=bar_colors(labels, selected),
+    fig = go.Figure(go.Bar(**kw, marker_color=bar_colors(labels, selected, horizontal if multicolor is None else multicolor),
                            text=[fmt_val(v, metric) for v in vals], textposition="outside",
                            cliponaxis=False, hovertemplate="<b>%{" + ("y" if horizontal else "x")
                            + "}</b><br>%{text}<extra></extra>"))
@@ -141,12 +153,13 @@ def bar_fig(s, selected, metric, horizontal=True, height=250):
     return fig
 
 
-def donut_fig(s, selected, metric, height=230):
+def donut_fig(s, selected, metric, height=230, color_map=None):
     s = s.clip(lower=0)  # a donut cannot show credit-note negatives
     if s.empty or s.sum() == 0:
         return empty_fig(height)
     labels = list(s.index)
-    colors = [DONUT_COLORS[i % 3] if selected in (None, l) else MUTED for i, l in enumerate(labels)]
+    colors = [MUTED if selected not in (None, l) else (color_map or {}).get(l, PALETTE[i % len(PALETTE)])
+              for i, l in enumerate(labels)]
     fig = go.Figure(go.Pie(labels=labels, values=list(s.values), hole=0.62, sort=False,
                            marker=dict(colors=colors, line=dict(color="white", width=2)),
                            textinfo="percent", hovertemplate="<b>%{label}</b><br>%{value:,.0f}<extra></extra>"))
@@ -166,13 +179,20 @@ def get_base(start, end, branches, units, grain):
     return base.assign(bucket=bucket_labels(p, grain), wk=bucket_labels(p, "W"), day=p.dt.strftime("%d %b %Y"))
 
 
+def describe(field, value):
+    return "New clients only" if field == "is_new_client" else f"{FIELD_LABEL[field]}: {value}"
+
+
 def levels_for(drill):
+    if drill["chart"] in KPI_DRILLS:
+        return ["list", "Client Name"]  # client list first, then that client's DN table
     return TREND_LEVELS[drill["grain"]] if drill["chart"] == "g-trend" else PATHS[drill["chart"]]
 
 
 def effective_sel(sel, drill):
     """Home filters plus the values picked while drilling."""
-    return {**(sel or {}), **{f: v for f, v in (drill or {}).get("picks", [])}}
+    extra = {"is_new_client": True} if (drill or {}).get("chart") == "k-new" else {}
+    return {**(sel or {}), **extra, **{f: v for f, v in (drill or {}).get("picks", [])}}
 
 
 # ---------- the whole view as one pure function (easy to test) ----------
@@ -187,8 +207,8 @@ def build_view(start, end, branches, units, metric, sel):
     kpis = [
         (fmt_tzs(prem), "TZS, net of credit notes"),
         (f"{d['Dnno'].nunique():,}", "distinct debit notes"),
-        (f"{clients:,}", "active clients"),
-        (f"{new_clients:,}", f"{new_clients / clients:.0%} of clients" if clients else "-"),
+        (f"{clients:,}", "active clients, click for list"),
+        (f"{new_clients:,}", f"{new_clients / clients:.0%} of clients, click for list" if clients else "-"),
         (f"{d['paid'].sum() / billed:.1%}" if billed else "-", "of billed premium (credit notes excluded)"),
     ]
 
@@ -218,6 +238,18 @@ TABLE_COLS = [
 ]
 
 
+def make_table(tid, columns):
+    return dash_table.DataTable(
+        id=tid, columns=columns, data=[], page_size=15, sort_action="native", export_format="csv",
+        style_table=dict(overflowX="auto"),
+        style_header=dict(fontWeight=600, background="#F3F5F6", border="none"),
+        style_cell=dict(fontFamily=FONT, fontSize="12.5px", padding="5px 8px", border="none",
+                        borderBottom="1px solid #E3E8EA", textAlign="left"),
+        style_cell_conditional=[{"if": {"column_id": c["id"]},
+                                 "textAlign": "right" if c.get("type") == "numeric" else "left"}
+                                for c in columns])
+
+
 def dn_table_rows(d):
     t = d.sort_values("posted", ascending=False)
     rows = pd.DataFrame({
@@ -229,12 +261,43 @@ def dn_table_rows(d):
     return rows.astype(object).where(rows.notna(), "").to_dict("records")
 
 
+CLIENT_COLS = [
+    dict(name="Client", id="client", type="text"), dict(name="Type", id="type", type="text"),
+    dict(name="Client group", id="group", type="text"),
+    dict(name="Policies", id="policies", type="numeric"),
+    dict(name="Premium (TZS)", id="prem", type="numeric",
+         format=Format(precision=0, scheme=Scheme.fixed, group=Group.yes)),
+    dict(name="Main class", id="cls", type="text"), dict(name="Insurers", id="insurers", type="numeric"),
+    dict(name="First product", id="product", type="text"), dict(name="Last posted", id="last", type="text"),
+]
+
+
+def client_table(d, metric):
+    if d.empty:
+        return dict(rows=[], summary="No clients for this selection")
+    g = d.groupby("Client Name")
+    t = pd.DataFrame({
+        "type": g["Client Type"].first(), "group": g["group"].first(),
+        "policies": g["Dnno"].nunique(), "prem": g["prem"].sum().round(0),
+        "cls": g["ChartClass"].agg(lambda x: x.value_counts().index[0]), "insurers": g["Insurer"].nunique(),
+        "product": d.sort_values("posted").groupby("Client Name")["Ins Class"].first(),
+        "last": g["posted"].max().dt.strftime("%Y-%m-%d")})
+    t = t.sort_values("policies" if metric == "count" else "prem", ascending=False)
+    t.insert(0, "client", t.index)
+    t["id"] = t.index  # lets a row click report which client it was
+    return dict(rows=t.astype(object).to_dict("records"),
+                summary=f"{len(t):,} clients. Click a row to see that client's debit notes.")
+
+
 def drill_view(start, end, branches, units, metric, sel, drill):
     """Everything the drill panel shows, given home filters (sel) and the drill state."""
     levels, picks = levels_for(drill), drill["picks"]
     base = get_base(start, end, branches, units, drill["grain"])
     d = apply_sel(base, effective_sel(sel, drill))
     out = dict(level=len(picks) + 1, levels=levels, side=drill["chart"] in SIDE_PANEL)
+    if drill["chart"] in KPI_DRILLS and not picks:
+        out.update(kind="clients", **client_table(d, metric))
+        return out
     if out["level"] >= len(levels):  # last stop: the documents themselves
         out.update(kind="table", rows=dn_table_rows(d),
                    summary=f"{len(d):,} lines across {d['Dnno'].nunique():,} debit notes")
@@ -250,7 +313,7 @@ def drill_view(start, end, branches, units, metric, sel, drill):
         fig = bar_fig(s, None, metric, height=max(240, 34 * len(s) + 24))
     out.update(kind="chart", field=field, fig=fig)
     if out["side"]:
-        out["side1"] = donut_fig(measure(d, "invoice_status", metric), None, metric, height=210)
+        out["side1"] = donut_fig(measure(d, "invoice_status", metric), None, metric, height=210, color_map=INVOICE_COLORS)
         out["side2"] = bar_fig(top_n(measure(d, "pay_method", metric), None), None, metric, height=230)
     return out
 
@@ -279,8 +342,9 @@ def graph(gid):
 
 
 def kpi(kid, label):
-    return html.Div([html.Div(label, style=dict(color="#5B6B73", fontSize="13px")),
-                     html.Div(id=kid)], style=CARD)
+    clickable = kid in KPI_DRILLS
+    return html.Div([html.Div(label, style=dict(color="#5B6B73", fontSize="13px")), html.Div(id=kid)],
+                    id=f"{kid}-card", n_clicks=0, style=dict(CARD, cursor="pointer") if clickable else CARD)
 
 
 def small_title(text):
@@ -340,14 +404,10 @@ app.layout = html.Div(style=dict(background="#F3F5F6", minHeight="100vh", paddin
                 small_title("Insurer invoice"), graph("g-side1"), small_title("Payment method"), graph("g-side2")]),
             html.Div(id="drill-table", style=HIDE, children=[
                 html.Div(id="tbl-count", style=dict(fontWeight=600, marginBottom="8px")),
-                dash_table.DataTable(
-                    id="t-drill", columns=TABLE_COLS, data=[], page_size=15, sort_action="native",
-                    export_format="csv", style_table=dict(overflowX="auto"),
-                    style_header=dict(fontWeight=600, background="#F3F5F6", border="none"),
-                    style_cell=dict(fontFamily=FONT, fontSize="12.5px", padding="5px 8px", border="none",
-                                    borderBottom="1px solid #E3E8EA", textAlign="left"),
-                    style_cell_conditional=[{"if": {"column_id": c["id"]}, "textAlign": "right" if c.get("type") == "numeric" else "left"}
-                                            for c in TABLE_COLS])]),
+                make_table("t-drill", TABLE_COLS)]),
+            html.Div(id="drill-clients", style=HIDE, children=[
+                html.Div(id="clients-count", style=dict(fontWeight=600, marginBottom="8px")),
+                make_table("t-clients", CLIENT_COLS)]),
         ]),
     ]),
 ])
@@ -396,7 +456,7 @@ def render(start, end, branches, units, metric, sel, drill, last):
                                    branches, units, metric, eff)
     cards = [[html.Div(v, style=dict(fontSize="26px", fontWeight=600, margin="4px 0 2px")),
               html.Div(sub, style=dict(color="#5B6B73", fontSize="12px"))] for v, sub in kpis]
-    bar = ", ".join(f"{FIELD_LABEL[f]}: {v}" for f, v in eff.items()) or \
+    bar = ", ".join(describe(f, v) for f, v in eff.items()) or \
         "No chart filters. Click a bar, slice or column to filter the page."
     root = CHARTS[last][0] if last in CHARTS else None
     can_drill = drill is None and root in (sel or {})
@@ -408,29 +468,42 @@ def render(start, end, branches, units, metric, sel, drill, last):
 
 # ---------- callbacks: drill-down ----------
 @app.callback(
-    Output("drill", "data"), Output("g-drill", "clickData"),
+    Output("drill", "data"), Output("g-drill", "clickData"), Output("t-clients", "active_cell"),
     Input("btn-drill", "n_clicks"), Input("btn-back", "n_clicks"), Input("btn-home", "n_clicks"),
-    Input("btn-clear", "n_clicks"), Input("g-drill", "clickData"),
+    Input("btn-clear", "n_clicks"), Input("g-drill", "clickData"), Input("t-clients", "active_cell"),
+    Input("k-cli-card", "n_clicks"), Input("k-new-card", "n_clicks"),
     Input({"type": "crumb", "index": ALL}, "n_clicks"),
     State("drill", "data"), State("last", "data"), State("store", "data"),
     State("dates", "start_date"), State("dates", "end_date"), prevent_initial_call=True)
-def on_nav(_d, _b, _h, _c, click, _crumbs, drill, last, sel, start, end):
+def on_nav(_d, _b, _h, _c, click, cell, _k1, _k2, _crumbs, drill, last, sel, start, end):
     trig = ctx.triggered_id
+    grain = grain_for(pd.Timestamp(start or MIN_DATE), pd.Timestamp(end or MAX_DATE))
+
+    def go(state):  # also clears the click memory so the same bar/row can be clicked again
+        return state, None, None
+
     if isinstance(trig, dict):  # breadcrumb: keep the first `index` picks
         if not ctx.triggered[0]["value"] or not drill:
             raise PreventUpdate
-        return {**drill, "picks": drill["picks"][:trig["index"]]}, None
+        return go({**drill, "picks": drill["picks"][:trig["index"]]})
     if trig in ("btn-clear", "btn-home"):
-        return None, None
+        return go(None)
+    if trig in KPI_OF:
+        if not ctx.triggered[0]["value"]:
+            raise PreventUpdate
+        return go({"chart": KPI_OF[trig], "grain": grain, "picks": []})
     if trig == "btn-drill":
         if last not in CHARTS or CHARTS[last][0] not in (sel or {}):
             raise PreventUpdate
-        grain = grain_for(pd.Timestamp(start or MIN_DATE), pd.Timestamp(end or MAX_DATE))
-        return {"chart": last, "grain": grain, "picks": []}, None
+        return go({"chart": last, "grain": grain, "picks": []})
     if not drill:
         raise PreventUpdate
     if trig == "btn-back":
-        return (None if not drill["picks"] else {**drill, "picks": drill["picks"][:-1]}), None
+        return go(None if not drill["picks"] else {**drill, "picks": drill["picks"][:-1]})
+    if trig == "t-clients":  # a row in the client list was clicked
+        if not cell or drill["chart"] not in KPI_DRILLS or drill["picks"]:
+            raise PreventUpdate
+        return go({**drill, "picks": [["Client Name", cell["row_id"]]]})
     if trig == "g-drill" and click:
         levels, n = levels_for(drill), len(drill["picks"])
         if n + 1 >= len(levels):
@@ -438,40 +511,51 @@ def on_nav(_d, _b, _h, _c, click, _crumbs, drill, last, sel, start, end):
         field, p = levels[n + 1], click["points"][0]
         value = p["x"] if field in TIME_FIELDS else p["y"]
         if value == "Other":
-            return no_update, None
-        return {**drill, "picks": drill["picks"] + [[field, value]]}, None
+            return no_update, None, no_update
+        return go({**drill, "picks": drill["picks"] + [[field, value]]})
     raise PreventUpdate
 
 
-@app.callback(
-    Output("crumbs", "children"), Output("drill-title", "children"), Output("g-drill", "figure"),
-    Output("drill-main", "style"), Output("drill-side", "style"), Output("drill-table", "style"),
-    Output("t-drill", "data"), Output("tbl-count", "children"),
-    Output("g-side1", "figure"), Output("g-side2", "figure"),
-    Input("dates", "start_date"), Input("dates", "end_date"), Input("branch", "value"),
-    Input("unit", "value"), Input("metric", "value"), Input("store", "data"), Input("drill", "data"))
+RD_KEYS = ["crumbs", "title", "fig", "main", "side", "table", "rows", "count", "side1", "side2",
+           "cbox", "crows", "ccount"]
+RD_IDS = [("crumbs", "children"), ("drill-title", "children"), ("g-drill", "figure"),
+          ("drill-main", "style"), ("drill-side", "style"), ("drill-table", "style"),
+          ("t-drill", "data"), ("tbl-count", "children"), ("g-side1", "figure"), ("g-side2", "figure"),
+          ("drill-clients", "style"), ("t-clients", "data"), ("clients-count", "children")]
+
+
+@app.callback([Output(i, p) for i, p in RD_IDS],
+              Input("dates", "start_date"), Input("dates", "end_date"), Input("branch", "value"),
+              Input("unit", "value"), Input("metric", "value"), Input("store", "data"), Input("drill", "data"))
 def render_drill(start, end, branches, units, metric, sel, drill):
     if not drill:
         raise PreventUpdate
     v = drill_view(pd.Timestamp(start or MIN_DATE), pd.Timestamp(end or MAX_DATE),
                    branches, units, metric, sel or {}, drill)
     root = v["levels"][0]
-    labels = [f"{FIELD_LABEL[root]}: {sel[root]}"] + [f"{FIELD_LABEL[f]}: {x}" for f, x in drill["picks"]]
+    first = KPI_DRILLS[drill["chart"]] if drill["chart"] in KPI_DRILLS else describe(root, (sel or {})[root])
+    labels = [first] + [f"{FIELD_LABEL[f]}: {x}" for f, x in drill["picks"]]
     crumbs = []
     for i, text in enumerate(labels):
         if i:
             crumbs.append(html.Span("/", style=dict(color=OTHER)))
-        current = i == len(labels) - 1
         crumbs.append(html.Button(text, id={"type": "crumb", "index": i}, n_clicks=0,
-                                  style=dict(BTN, fontWeight=600 if current else 400, padding="2px 10px")))
-    if v["kind"] == "table":
-        return (crumbs, "", no_update, HIDE, HIDE, span(6), v["rows"], v["summary"], no_update, no_update)
-    side = v["side"]
-    title = [html.Span(f"{FIELD_LABEL[v['field']]} breakdown"),
-             html.Span("  click a bar to narrow down", style=dict(color="#5B6B73", fontWeight=400,
-                                                                    fontSize="12px"))]
-    return (crumbs, title, v["fig"], span(4 if side else 6), span(2) if side else HIDE, HIDE,
-            no_update, no_update, v.get("side1", no_update), v.get("side2", no_update))
+                                  style=dict(BTN, fontWeight=600 if i == len(labels) - 1 else 400,
+                                             padding="2px 10px")))
+    o = dict.fromkeys(RD_KEYS, no_update)
+    o.update(crumbs=crumbs, main=HIDE, side=HIDE, table=HIDE, cbox=HIDE)
+    if v["kind"] == "clients":
+        o.update(cbox=span(6), crows=v["rows"], ccount=v["summary"])
+    elif v["kind"] == "table":
+        o.update(table=span(6), rows=v["rows"], count=v["summary"])
+    else:
+        side = v["side"]
+        o.update(title=[html.Span(f"{FIELD_LABEL[v['field']]} breakdown"),
+                        html.Span("  click a bar to narrow down",
+                                  style=dict(color="#5B6B73", fontWeight=400, fontSize="12px"))],
+                 fig=v["fig"], main=span(4 if side else 6), side=span(2) if side else HIDE,
+                 side1=v.get("side1", no_update), side2=v.get("side2", no_update))
+    return [o[k] for k in RD_KEYS]
 
 
 if __name__ == "__main__":
